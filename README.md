@@ -1,5 +1,8 @@
 # 给 AI 画 PCB 装上物理护栏：基于 .eprj3 的静态 DFM、差分阻抗与载流核验引擎实战
 
+> **参赛标签**：`#嘉立创EDA AI生态热身赛` · 嘉立创EDA × 立创开源硬件平台（OSHWHub）工具生态赛道  
+> **开源仓库**：https://github.com/AnityaLab/eprj3-dfm-lint · **开源协议**：MIT · **零第三方重型依赖**（Python 3 标准库实现）
+
 ## 从“能连通”到“敢打样”：AI 辅助画板的三类隐性雷区
 
 过去一年里，借助命令行接口与大模型智能体自动生成原理图和 PCB，已经从概念演示走进了个人开发者和小型硬件团队的日常工作流。在嘉立创 EDA 专业版开放 CLI 与 `.eprj3` 工程文件结构后，开发者用几句自然语言就能在几分钟内拉出一块带 Type-C 供电、微控制器和通信接口的四层板初稿。然而，只要真正把这类自动生成的工程直接送进板厂制板，工程师很快就会撞上一堵硬墙：大模型非常擅长保证网表逻辑连通，却对板厂的物理公差、传输线电磁场特性和铜箔热耗散缺乏定量约束。
@@ -69,15 +72,28 @@ PYTHONPATH=. python3 -m pytest -v tests/test_eprj3_dfm_lint.py
 PYTHONPATH=. python3 run_benchmark.py
 ```
 
+## 目标验收表
+
+下表将每项 DFM 制造约束、高频差分阻抗、载流热学与智能体接入目标逐一映射到可直接复现的 CLI 命令与 `tests/test_eprj3_dfm_lint.py` 自动化验收测试（全套 `18/18` 通过）：
+
+| 验收目标 | 核心约束与物理模型 | 可复现 CLI 命令 | 对应 `pytest` 验收用例 | 实测验收结论 |
+| --- | --- | --- | --- | --- |
+| **1. 基础制造工艺（DFM）与零误报核验** | 覆盖嘉立创 4 层板最小线宽（0.0889 mm）、线间净距、板边净距、过孔孔径、焊环宽度与丝印压焊盘 6 类检查 | `PYTHONPATH=. python3 -m pytest -v tests/test_eprj3_dfm_lint.py -k "case01 or case02 or invalid_archive"` | `test_case01_clean_board_passes`, `test_case02_detects_all_dfm_faults`, `test_invalid_archive_raises` | `case01` 0E/0W 通过；`case02` 精准检出 5E+1W；损坏/缺失归档抛出 `FileNotFoundError` |
+| **2. 高频差分阻抗反解与组内等长偏斜核验** | Hammerstad-Jensen 有限铜厚微带线 + 边沿耦合差分阻抗模型（`JLC04161H-7628` / `JLC04161H-3313`）及 50 步二分线宽反解 | `PYTHONPATH=. python3 -m pytest -v tests/test_eprj3_dfm_lint.py -k "case03 or microstrip or diff_impedance"` | `test_case03_detects_impedance_and_skew`, `test_microstrip_50ohm_jlc7628_physical_range`, `test_diff_impedance_solver_accuracy`, `test_diff_impedance_monotonicity_with_width_and_spacing` | `case03` 精准检出 130.67 Ω 阻抗失配与 1.80 mm 偏斜；90 Ω 反解误差 `< 0.25 Ω`；单调性全过 |
+| **3. 电源载流与 IPC-2152 稳态温升核验** | IPC-2221 / IPC-2152 载流经验公式（外层/内层区分），计算稳态温升 $\Delta T$ 并反解 $\Delta T \le 20^\circ\text{C}$ 最小安全线宽 | `PYTHONPATH=. python3 -m pytest -v tests/test_eprj3_dfm_lint.py -k "case04 or ipc2152"` | `test_case04_detects_ipc2152_thermal_overload`, `test_ipc2152_width_and_temp_consistency`, `test_ipc2152_internal_layer_hotter_than_external` | `case04` 检出 `DC_12V_IN`（190.31 °C）与 `CORE_3V3`（23.73 °C）；温升反解一致性误差 `< 0.2 °C` |
+| **4. 闭环 `auto_fix` 耦合约束自动修复** | 针对 DFM、差分阻抗/等长（加宽并同步平移负端中心距防撞线）与电源载流生成结构化补丁并二次复验 | `PYTHONPATH=. python3 -m pytest -v tests/test_eprj3_dfm_lint.py -k "autofix"` | `test_autofix_closes_loop_on_case02`, `test_autofix_closes_loop_on_case03`, `test_autofix_closes_loop_on_case04` | 算例 02/03/04 执行 `apply_auto_fixes` 后二次核验全部归零（`0E/0W`，`passed=True`） |
+| **5. 千线级空间网格索引加速与召回等价性** | `SpatialGrid2D` 均匀网格哈希索引与精确欧氏线段距离计算，对比 $O(N^2)$ 朴素算法验证 100% 召回一致 | `PYTHONPATH=. python3 -m pytest -v tests/test_eprj3_dfm_lint.py -k "segment or spatial" && PYTHONPATH=. python3 run_benchmark.py` | `test_segment_distance_intersecting_and_parallel`, `test_spatial_grid_matches_bruteforce_exact` | 缺陷集合与朴素算法逐条完全一致；$N=1000$ 耗时由 1,859.56 ms 降至 31.30 ms（59.40× 加速） |
+| **6. JSON-RPC 2.0 / MCP 智能体工具协议接入** | 暴露 `lint_eprj3`、`calc_impedance`、`calc_ampacity` 三个确定性 MCP 工具供 AI 编程智能体直接调用 | `PYTHONPATH=. python3 -m pytest -v tests/test_eprj3_dfm_lint.py -k "mcp"` | `test_mcp_tools_list`, `test_mcp_lint_eprj3_call`, `test_mcp_calc_impedance_and_ampacity` | 工具列表、归档扫描、阻抗/载流工具调用返回严格 JSON-RPC 2.0 载荷，全部通过 |
+
 把制造工艺规则、解析阻抗方程与热学载流边界前置到 `.eprj3` 静态检查层，等于在 AI 的概率生成能力和工厂的物理确定性之间搭起了一座可验证的桥梁。后续这套工具还可继续扩展对圆弧走线（`ARC`）、多边形覆铜孤岛检测以及差分过孔回流地孔距离的静态审查，让独立开发者和开源硬件团队用更低的试错成本，把自然语言构想真正稳定地变成一次点亮的实物电路板。
 
 ---
 
 ## 作者与复现说明
 
-- **作者署名**：郭致洋（笔名：无常）
-- **联系电话**：18753509232
+- **作者署名**：无常（AnityaLab）
 - **联系邮箱**：guoxiaoxiaoyu@gmail.com
-- **开源主页**：https://github.com/Anthem9
+- **开源主页**：https://github.com/AnityaLab
+- **赛事标签**：`#嘉立创EDA AI生态热身赛`
 - **投稿目标**：嘉立创EDA × 立创开源硬件平台（OSHWHub）「AI驱动硬件开发工具生态热身赛（工具生态赛道）」及配套「全民传播有礼」技术实战图文
-- **代码与基准复现**：完整源码、4 组 `.eprj3` 测试归档与 18 项 `pytest` 测试用例均位于本交付目录 `deliverable_01/`，零第三方重型依赖，全部数据由 `run_benchmark.py` 本地实测生成。
+- **代码与基准复现**：完整源码、4 组 `.eprj3` 测试归档（`fixtures/`）与 18 项 `pytest` 测试用例（`tests/test_eprj3_dfm_lint.py`）均位于本仓库根目录，零第三方重型依赖，全部数据由 `run_benchmark.py` 本地实测生成。
